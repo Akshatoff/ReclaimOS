@@ -59,15 +59,26 @@ Fields:
 - co2_saved_per_kg: number, kg CO2 saved per kg recycled`;
 }
 
+// OpenRouter model used for vision grading. Defaults to Qwen2.5-VL 72B's
+// FREE tier (":free" suffix = $0 cost, no credit card needed) so the app
+// works out of the box with a free OpenRouter API key. It's a strong vision
+// model with good JSON-schema compliance. If it's rate-limited or pulled,
+// swap via OPENROUTER_MODEL — "meta-llama/llama-3.2-11b-vision-instruct:free"
+// is a solid free fallback, or use a paid model like "openai/gpt-4o-mini" for
+// higher throughput/quality.
+const DEFAULT_MODEL = "qwen/qwen2.5-vl-72b-instruct:free";
+
+// Standard JSON Schema (not Gemini's dialect) — used with OpenRouter's
+// response_format: json_schema, which this model supports in strict mode.
 const SCHEMA = {
-  type: "OBJECT",
+  type: "object",
   properties: {
-    material_category: { type: "STRING", enum: [...MATERIALS] },
-    quality_grade: { type: "STRING", enum: [...GRADES] },
-    confidence_score: { type: "INTEGER" },
-    contamination_notes: { type: "STRING" },
-    estimated_rate_per_kg_inr: { type: "NUMBER" },
-    co2_saved_per_kg: { type: "NUMBER" },
+    material_category: { type: "string", enum: [...MATERIALS] },
+    quality_grade: { type: "string", enum: [...GRADES] },
+    confidence_score: { type: "integer" },
+    contamination_notes: { type: "string" },
+    estimated_rate_per_kg_inr: { type: "number" },
+    co2_saved_per_kg: { type: "number" },
   },
   required: [
     "material_category",
@@ -77,42 +88,50 @@ const SCHEMA = {
     "estimated_rate_per_kg_inr",
     "co2_saved_per_kg",
   ],
+  additionalProperties: false,
 };
 
-async function callGemini(apiKey: string, image: string, mimeType: string): Promise<ScanResult> {
+async function callOpenRouter(apiKey: string, image: string, mimeType: string): Promise<ScanResult> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 30_000);
+  const model = process.env.OPENROUTER_MODEL || DEFAULT_MODEL;
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "x-goog-api-key": apiKey },
-        body: JSON.stringify({
-          contents: [
-            {
-              parts: [
-                { text: buildPrompt() },
-                { inline_data: { mime_type: mimeType, data: image } },
-              ],
-            },
-          ],
-          generationConfig: {
-            responseMimeType: "application/json",
-            responseSchema: SCHEMA,
-            temperature: 0.2,
-            thinkingConfig: { thinkingBudget: 0 },
-          },
-        }),
-        signal: controller.signal,
+    const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+        // Optional but recommended by OpenRouter for attribution/rate-limit fairness.
+        "HTTP-Referer": process.env.OPENROUTER_SITE_URL || "https://reclaimos.app",
+        "X-Title": "ReclaimOS",
       },
-    );
+      body: JSON.stringify({
+        model,
+        temperature: 0.2,
+        messages: [
+          { role: "system", content: buildPrompt() },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "Grade the scrap material in this photo." },
+              { type: "image_url", image_url: { url: `data:${mimeType};base64,${image}` } },
+            ],
+          },
+        ],
+        response_format: {
+          type: "json_schema",
+          json_schema: { name: "scrap_grade", strict: true, schema: SCHEMA },
+        },
+      }),
+      signal: controller.signal,
+    });
     if (!res.ok) {
-      throw new Error(`Gemini responded ${res.status}`);
+      const body = await res.text().catch(() => "");
+      throw new Error(`OpenRouter responded ${res.status}: ${body.slice(0, 300)}`);
     }
     const data = await res.json();
-    const text: string | undefined = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!text) throw new Error("Empty Gemini response");
+    const text: string | undefined = data?.choices?.[0]?.message?.content;
+    if (!text) throw new Error("Empty OpenRouter response");
     const parsed = JSON.parse(text);
 
     const material: Material = MATERIALS.includes(parsed.material_category)
@@ -154,17 +173,17 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "No image provided" }, { status: 400 });
   }
 
-  const apiKey = process.env.GEMINI_API_KEY;
+  const apiKey = process.env.OPENROUTER_API_KEY;
   if (!apiKey || !image) {
     return NextResponse.json(
-      demoResult(sampleId, image, "Demo mode — add GEMINI_API_KEY to enable live Gemini vision analysis."),
+      demoResult(sampleId, image, "Demo mode — add OPENROUTER_API_KEY to enable live AI vision analysis."),
     );
   }
 
   try {
-    return NextResponse.json(await callGemini(apiKey, image, mimeType));
+    return NextResponse.json(await callOpenRouter(apiKey, image, mimeType));
   } catch (err) {
-    console.error("[analyze-scrap] Gemini failed, using demo fallback:", err);
+    console.error("[analyze-scrap] OpenRouter failed, using demo fallback:", err);
     return NextResponse.json(
       demoResult(sampleId, image, "AI service unavailable — showing a realistic demo estimate."),
     );
